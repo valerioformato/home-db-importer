@@ -66,6 +66,8 @@ impl HealthDataReader {
             "basal_metabolic_rate_record_table",
             "body_fat_record_table",
             "exercise_session_record_table",
+            "nutrition_record_table",
+            "hydration_record_table",
         ];
 
         for table in &tables_to_check {
@@ -951,6 +953,170 @@ impl HealthDataReader {
         })
     }
 
+    /// Retrieves nutrition data after a specific timestamp
+    pub fn get_nutrition_since(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<HealthRecord>, Box<dyn Error>> {
+        if !self.db_exists() {
+            return Err(format!("Database file does not exist: {}", self.db_path).into());
+        }
+
+        let conn = self.open_connection()?;
+        let mut records = Vec::new();
+
+        // Query for nutrition records - selecting key nutritional fields
+        let query = match since {
+            Some(_timestamp) => {
+                "SELECT nr.start_time, nr.end_time, nr.energy, nr.total_carbohydrate, 
+                        nr.protein, nr.total_fat, nr.saturated_fat, nr.unsaturated_fat,
+                        nr.trans_fat, nr.cholesterol, nr.sodium, nr.potassium,
+                        nr.total_carbohydrate, nr.dietary_fiber, nr.sugar, nr.calcium,
+                        nr.vitamin_c, nr.iron, nr.meal_type, ai.app_name, nr.meal_name
+                 FROM nutrition_record_table nr
+                 LEFT JOIN application_info_table ai ON nr.app_info_id = ai.row_id
+                 WHERE nr.start_time > ? 
+                 ORDER BY nr.start_time ASC"
+                    .to_string()
+            }
+            None => "SELECT nr.start_time, nr.end_time, nr.energy, nr.total_carbohydrate, 
+                        nr.protein, nr.total_fat, nr.saturated_fat, nr.unsaturated_fat,
+                        nr.trans_fat, nr.cholesterol, nr.sodium, nr.potassium,
+                        nr.total_carbohydrate, nr.dietary_fiber, nr.sugar, nr.calcium,
+                        nr.vitamin_c, nr.iron, nr.meal_type, ai.app_name, nr.meal_name
+                 FROM nutrition_record_table nr
+                 LEFT JOIN application_info_table ai ON nr.app_info_id = ai.row_id
+                 ORDER BY nr.start_time ASC"
+                .to_string(),
+        };
+
+        let mut stmt = match conn.prepare(&query) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                // If the table doesn't exist yet, return empty results
+                if e.to_string().contains("no such table") {
+                    return Ok(Vec::new());
+                }
+                return Err(Box::new(e));
+            }
+        };
+
+        let mut rows = match since {
+            Some(timestamp) => {
+                let unix_timestamp = timestamp.timestamp_millis();
+                stmt.query([unix_timestamp])?
+            }
+            None => stmt.query([])?,
+        };
+
+        while let Some(row_result) = rows.next()? {
+            match self.map_nutrition_row(row_result) {
+                Ok(records_list) => records.extend(records_list),
+                Err(e) => eprintln!("Error reading nutrition record: {}", e),
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Maps a database row to multiple Nutrition HealthRecords (one for each nutrient)
+    fn map_nutrition_row(&self, row: &Row) -> SqliteResult<Vec<HealthRecord>> {
+        let start_time_millis: i64 = row.get(0)?;
+        let _end_time_millis: i64 = row.get(1)?;
+        let energy_kcal: Option<f64> = row.get(2).ok();
+        let carbohydrate_total_g: Option<f64> = row.get(3).ok();
+        let protein_g: Option<f64> = row.get(4).ok();
+        let total_fat_g: Option<f64> = row.get(5).ok();
+        let saturated_fat_g: Option<f64> = row.get(6).ok();
+        let unsaturated_fat_g: Option<f64> = row.get(7).ok();
+        let trans_fat_g: Option<f64> = row.get(8).ok();
+        let cholesterol_mg: Option<f64> = row.get(9).ok();
+        let sodium_mg: Option<f64> = row.get(10).ok();
+        let potassium_mg: Option<f64> = row.get(11).ok();
+        let total_carbohydrate_g: Option<f64> = row.get(12).ok();
+        let dietary_fiber_g: Option<f64> = row.get(13).ok();
+        let sugar_g: Option<f64> = row.get(14).ok();
+        let calcium_mg: Option<f64> = row.get(15).ok();
+        let vitamin_c_mg: Option<f64> = row.get(16).ok();
+        let iron_mg: Option<f64> = row.get(17).ok();
+        let meal_type: i64 = row.get(18)?;
+        let app_name: String = row.get(19).unwrap_or_else(|_| "unknown".to_string());
+        let meal_name: String = row.get(20).unwrap_or_else(|_| "unknown".to_string());
+
+        let timestamp = Utc
+            .timestamp_millis_opt(start_time_millis)
+            .single()
+            .unwrap_or_else(Utc::now);
+
+        let mut records = Vec::new();
+
+        // Helper closure to create nutrition records
+        let mut create_nutrition_record = |nutrient_name: &str, value: Option<f64>, unit: &str| {
+            if let Some(val) = value {
+                // Convert from potential large units to standard units
+                let converted_value = match unit {
+                    "kcal" => {
+                        // Energy appears to be in joules (very large numbers), convert to kcal
+                        if val > 10000.0 {
+                            val / 4184.0 // Convert joules to kcal (1 kcal = 4184 joules)
+                        } else {
+                            val
+                        }
+                    }
+                    "g" | "mg" => {
+                        // For nutrients, values might be in milligrams when they should be in grams
+                        // If values are very large (> 1000 for things that should be in grams), convert
+                        if unit == "g"
+                            && val > 1000.0
+                            && (nutrient_name.contains("Fat")
+                                || nutrient_name.contains("Protein")
+                                || nutrient_name.contains("Carbohydrate"))
+                        {
+                            val / 1000.0 // Convert mg to g
+                        } else {
+                            val
+                        }
+                    }
+                    _ => val,
+                };
+
+                let mut metadata = HashMap::new();
+                metadata.insert("app_name".to_string(), app_name.clone());
+                metadata.insert("meal_type".to_string(), meal_type.to_string());
+                metadata.insert("food_name".to_string(), meal_name.clone());
+                metadata.insert("unit".to_string(), unit.to_string());
+                metadata.insert("nutrient".to_string(), nutrient_name.to_string());
+
+                records.push(HealthRecord {
+                    record_type: format!("Nutrition_{}", nutrient_name),
+                    timestamp,
+                    value: converted_value,
+                    metadata,
+                });
+            }
+        };
+
+        // Create records for each nutrient that has a value
+        create_nutrition_record("Energy", energy_kcal, "kcal");
+        create_nutrition_record("Carbohydrate", carbohydrate_total_g, "g");
+        create_nutrition_record("Protein", protein_g, "g");
+        create_nutrition_record("TotalFat", total_fat_g, "g");
+        create_nutrition_record("SaturatedFat", saturated_fat_g, "g");
+        create_nutrition_record("UnsaturatedFat", unsaturated_fat_g, "g");
+        create_nutrition_record("TransFat", trans_fat_g, "g");
+        create_nutrition_record("Cholesterol", cholesterol_mg, "mg");
+        create_nutrition_record("Sodium", sodium_mg, "mg");
+        create_nutrition_record("Potassium", potassium_mg, "mg");
+        create_nutrition_record("TotalCarbohydrate", total_carbohydrate_g, "g");
+        create_nutrition_record("DietaryFiber", dietary_fiber_g, "g");
+        create_nutrition_record("Sugar", sugar_g, "g");
+        create_nutrition_record("Calcium", calcium_mg, "mg");
+        create_nutrition_record("VitaminC", vitamin_c_mg, "mg");
+        create_nutrition_record("Iron", iron_mg, "mg");
+
+        Ok(records)
+    }
+
     /// Gets all available health data since a specific timestamp
     pub fn get_all_health_data_since(
         &self,
@@ -1071,12 +1237,35 @@ impl HealthDataReader {
             Err(e) => eprintln!("Error fetching exercise session data: {}", e),
         }
 
+        // Get nutrition data
+        match self.get_nutrition_since(since) {
+            Ok(records) => {
+                if !records.is_empty() {
+                    // Group nutrition records by nutrient type
+                    let mut nutrition_groups: HashMap<String, Vec<HealthRecord>> = HashMap::new();
+
+                    for record in records {
+                        nutrition_groups
+                            .entry(record.record_type.clone())
+                            .or_insert_with(Vec::new)
+                            .push(record);
+                    }
+
+                    // Add each nutrient type as a separate data type
+                    for (nutrient_type, nutrient_records) in nutrition_groups {
+                        all_data.insert(nutrient_type, nutrient_records);
+                    }
+                }
+            }
+            Err(e) => eprintln!("Error fetching nutrition data: {}", e),
+        }
+
         Ok(all_data)
     }
 
     /// Gets health data for specific data types since a specific timestamp
     /// data_types: List of data types to include (e.g., ["HeartRate", "Steps", "TotalCalories"])
-    /// Available types: HeartRate, Steps, Sleep, SleepDuration, SleepState, Weight, ActiveCalories, TotalCalories, BasalMetabolicRate, BodyFat, ExerciseSession
+    /// Available types: HeartRate, Steps, Sleep, SleepDuration, SleepState, Weight, ActiveCalories, TotalCalories, BasalMetabolicRate, BodyFat, ExerciseSession, Nutrition
     pub fn get_filtered_health_data_since(
         &self,
         since: Option<DateTime<Utc>>,
@@ -1222,6 +1411,32 @@ impl HealthDataReader {
                     }
                 }
                 Err(e) => eprintln!("Error fetching exercise session data: {}", e),
+            }
+        }
+
+        // Get nutrition data
+        if should_include("Nutrition") {
+            match self.get_nutrition_since(since) {
+                Ok(records) => {
+                    if !records.is_empty() {
+                        // Group nutrition records by nutrient type
+                        let mut nutrition_groups: HashMap<String, Vec<HealthRecord>> =
+                            HashMap::new();
+
+                        for record in records {
+                            nutrition_groups
+                                .entry(record.record_type.clone())
+                                .or_insert_with(Vec::new)
+                                .push(record);
+                        }
+
+                        // Add each nutrient type as a separate data type
+                        for (nutrient_type, nutrient_records) in nutrition_groups {
+                            all_data.insert(nutrient_type, nutrient_records);
+                        }
+                    }
+                }
+                Err(e) => eprintln!("Error fetching nutrition data: {}", e),
             }
         }
 
