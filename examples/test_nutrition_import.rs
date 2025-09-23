@@ -18,12 +18,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match reader.get_nutrition_since(None) {
         Ok(records) => {
             println!("Found {} nutrition records", records.len());
-            
+
             if !records.is_empty() {
                 // Group by nutrient type for summary
                 let mut nutrient_counts: HashMap<String, usize> = HashMap::new();
                 for record in &records {
-                    *nutrient_counts.entry(record.record_type.clone()).or_insert(0) += 1;
+                    *nutrient_counts
+                        .entry(record.record_type.clone())
+                        .or_insert(0) += 1;
                 }
 
                 println!("\nNutrient types and counts:");
@@ -35,7 +37,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("\nFirst 5 nutrition records:");
                 for (i, record) in records.iter().take(5).enumerate() {
                     println!("{}. Type: {}", i + 1, record.record_type);
-                    println!("   Timestamp: {}", record.timestamp.format("%Y-%m-%d %H:%M:%S"));
+                    println!(
+                        "   Timestamp: {}",
+                        record.timestamp.format("%Y-%m-%d %H:%M:%S")
+                    );
                     println!("   Value: {}", record.value);
                     if let Some(unit) = record.metadata.get("unit") {
                         println!("   Unit: {}", unit);

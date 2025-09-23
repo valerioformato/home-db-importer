@@ -1117,6 +1117,174 @@ impl HealthDataReader {
         Ok(records)
     }
 
+    /// Retrieves nutrition data with gap-filling for a specified time range
+    /// This method checks what data already exists in InfluxDB and only imports missing data points
+    pub async fn get_nutrition_with_gap_filling(
+        &self,
+        influx_client: &crate::influx_client::InfluxClient,
+        days_back: i64,
+    ) -> Result<Vec<HealthRecord>, Box<dyn Error>> {
+        if !self.db_exists() {
+            return Err(format!("Database file does not exist: {}", self.db_path).into());
+        }
+
+        println!(
+            "Starting nutrition gap-filling for the last {} days",
+            days_back
+        );
+
+        // Get existing timestamps from InfluxDB
+        let existing_timestamps = influx_client
+            .get_existing_nutrition_timestamps(days_back)
+            .await?;
+
+        let conn = self.open_connection()?;
+        let mut records = Vec::new();
+
+        // Calculate the time range
+        let end_time = Utc::now();
+        let start_time = end_time - chrono::Duration::days(days_back);
+        let start_timestamp_millis = start_time.timestamp_millis();
+
+        println!();
+        println!("📊 Nutrition Gap-Filling Analysis");
+        println!("==================================");
+        println!(
+            "Time range: {} to {} ({} days)",
+            start_time.format("%Y-%m-%d %H:%M:%S"),
+            end_time.format("%Y-%m-%d %H:%M:%S"),
+            days_back
+        );
+        println!(
+            "InfluxDB existing meal timestamps: {}",
+            existing_timestamps.len()
+        );
+
+        // First, count total nutrition records in the time range to show progress
+        let count_query = "SELECT COUNT(*) FROM nutrition_record_table nr
+                          WHERE nr.start_time >= ?";
+
+        let total_db_records = match conn.prepare(count_query) {
+            Ok(mut stmt) => stmt
+                .query_row([start_timestamp_millis], |row| row.get::<_, i64>(0))
+                .unwrap_or(0),
+            Err(_) => 0,
+        };
+
+        println!(
+            "SQLite database records (time range):   {}",
+            total_db_records
+        );
+        println!();
+
+        if total_db_records == 0 {
+            println!("⚠️  No nutrition data found in SQLite database for the specified time range");
+            return Ok(Vec::new());
+        }
+
+        println!("🔍 Processing nutrition records and checking for gaps...");
+
+        // Query for nutrition records from the specified time range
+        let query = "SELECT nr.start_time, nr.end_time, nr.energy, nr.total_carbohydrate, 
+                        nr.protein, nr.total_fat, nr.saturated_fat, nr.unsaturated_fat,
+                        nr.trans_fat, nr.cholesterol, nr.sodium, nr.potassium,
+                        nr.total_carbohydrate, nr.dietary_fiber, nr.sugar, nr.calcium,
+                        nr.vitamin_c, nr.iron, nr.meal_type, ai.app_name, nr.meal_name
+                 FROM nutrition_record_table nr
+                 LEFT JOIN application_info_table ai ON nr.app_info_id = ai.row_id
+                 WHERE nr.start_time >= ?
+                 ORDER BY nr.start_time ASC";
+
+        let mut stmt = match conn.prepare(query) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                // If the table doesn't exist, return empty results
+                if e.to_string().contains("no such table") {
+                    println!("Nutrition table not found in database");
+                    return Ok(Vec::new());
+                }
+                return Err(Box::new(e));
+            }
+        };
+
+        let mut rows = stmt.query([start_timestamp_millis])?;
+        let mut total_count = 0;
+        let mut new_count = 0;
+        let mut duplicate_count = 0;
+        let progress_interval = std::cmp::max(1, total_db_records / 10); // Show progress every 10%
+
+        while let Some(row_result) = rows.next()? {
+            total_count += 1;
+
+            // Show progress every 10% or for smaller datasets, every 100 records
+            if total_count % progress_interval == 0 || total_count % 100 == 0 {
+                let progress_percent = (total_count as f64 / total_db_records as f64) * 100.0;
+                println!(
+                    "  Progress: {:.1}% ({}/{} records processed, {} gaps found so far)",
+                    progress_percent, total_count, total_db_records, new_count
+                );
+            }
+
+            // Get the timestamp from the row to check if it already exists
+            let time_millis: i64 = row_result.get(0)?;
+
+            // Check if this timestamp already exists in InfluxDB
+            if existing_timestamps.contains(&time_millis) {
+                duplicate_count += 1;
+                continue; // Skip this record as it already exists
+            }
+
+            // This is a new record, add all its nutrition records to the import list
+            match self.map_nutrition_row(row_result) {
+                Ok(nutrition_records) => {
+                    let nutrient_count = nutrition_records.len();
+                    records.extend(nutrition_records);
+                    new_count += nutrient_count;
+                }
+                Err(e) => eprintln!("Error reading nutrition record: {}", e),
+            }
+        }
+
+        println!();
+        println!("📈 Nutrition Gap-Filling Summary");
+        println!("=================================");
+        println!(
+            "SQLite database meals (last {} days):   {}",
+            days_back, total_count
+        );
+        println!(
+            "InfluxDB existing meals:                 {}",
+            duplicate_count
+        );
+        println!(
+            "Gap-filled meals to import:              {}",
+            (new_count / 16).max(1) // Approximate meals (16 nutrients per meal)
+        );
+        println!("Gap-filled nutrient records to import:  {}", new_count);
+        println!();
+
+        if total_count > 0 {
+            let coverage_percent = (duplicate_count as f64 / total_count as f64) * 100.0;
+            println!(
+                "📊 Data Coverage: {:.1}% ({} of {} meals already in InfluxDB)",
+                coverage_percent, duplicate_count, total_count
+            );
+
+            if new_count > 0 {
+                println!(
+                    "🔄 Action: {} new nutrition records will be imported to fill gaps",
+                    new_count
+                );
+            } else {
+                println!("✅ Action: No gaps found - all nutrition data is already in InfluxDB");
+            }
+        } else {
+            println!("⚠️  No nutrition data found in SQLite database for the specified time range");
+        }
+
+        Ok(records)
+    }
+
     /// Gets all available health data since a specific timestamp
     pub fn get_all_health_data_since(
         &self,
@@ -1247,7 +1415,7 @@ impl HealthDataReader {
                     for record in records {
                         nutrition_groups
                             .entry(record.record_type.clone())
-                            .or_insert_with(Vec::new)
+                            .or_default()
                             .push(record);
                     }
 
@@ -1426,7 +1594,7 @@ impl HealthDataReader {
                         for record in records {
                             nutrition_groups
                                 .entry(record.record_type.clone())
-                                .or_insert_with(Vec::new)
+                                .or_default()
                                 .push(record);
                         }
 

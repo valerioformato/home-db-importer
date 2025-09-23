@@ -122,6 +122,12 @@ enum Commands {
         /// Run normal sync first to update state, then use gap-filling as a maintenance operation.
         #[arg(long)]
         gap_fill_heart_rate: Option<i64>,
+
+        /// Enable nutrition gap-filling mode (checks InfluxDB for existing data in the last N days and fills gaps).
+        /// Note: Gap-filling mode only imports nutrition data and does not update the state file.
+        /// Run normal sync first to update state, then use gap-filling as a maintenance operation.
+        #[arg(long)]
+        gap_fill_nutrition: Option<i64>,
     },
 
     /// Validate a CSV file format without importing
@@ -337,6 +343,7 @@ async fn main() {
             dry_run,
             data_types,
             gap_fill_heart_rate,
+            gap_fill_nutrition,
         } => {
             println!("Importing health data from SQLite database: '{}'", source);
             println!("  URL: {}", url);
@@ -402,6 +409,10 @@ async fn main() {
                 // Gap-filling mode: Only process heart rate data
                 println!("Gap-filling mode: Only importing heart rate data (assuming other data types are already synced)");
                 HashMap::new() // Start with empty map, will be populated by gap-filling
+            } else if let Some(_days_back) = gap_fill_nutrition {
+                // Gap-filling mode: Only process nutrition data
+                println!("Gap-filling mode: Only importing nutrition data (assuming other data types are already synced)");
+                HashMap::new() // Start with empty map, will be populated by gap-filling
             } else if let Some(data_types_filter) = requested_data_types {
                 // Use filtered retrieval
                 match reader.get_filtered_health_data_since(
@@ -458,6 +469,51 @@ async fn main() {
                 }
             }
 
+            // Handle nutrition gap-filling if requested
+            if let Some(days_back) = gap_fill_nutrition {
+                println!(
+                    "\nNutrition gap-filling enabled for the last {} days",
+                    days_back
+                );
+                println!("📋 Gap-filling mode: Only nutrition data will be imported");
+                println!("   (Other data types assumed to be already synced)");
+
+                match reader
+                    .get_nutrition_with_gap_filling(&influx_client, days_back)
+                    .await
+                {
+                    Ok(gap_fill_records) => {
+                        if !gap_fill_records.is_empty() {
+                            println!(
+                                "✅ Adding {} gap-filled nutrition records",
+                                gap_fill_records.len()
+                            );
+                            // Group nutrition records by nutrient type
+                            let mut nutrition_map: HashMap<String, Vec<_>> = HashMap::new();
+                            for record in gap_fill_records {
+                                let record_type = record.record_type.clone();
+                                nutrition_map
+                                    .entry(record_type)
+                                    .or_insert_with(Vec::new)
+                                    .push(record);
+                            }
+
+                            // Add all nutrition record types to the main records map
+                            for (record_type, records) in nutrition_map {
+                                records_map.insert(record_type, records);
+                            }
+                        } else {
+                            println!("✅ No nutrition gaps found - all data is up to date");
+                            // Keep records_map empty since no gaps were found
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("❌ Nutrition gap-filling failed: {}", e);
+                        process::exit(1);
+                    }
+                }
+            }
+
             // Count total records
             let total_records: usize = records_map.values().map(|v| v.len()).sum();
 
@@ -495,7 +551,7 @@ async fn main() {
                     );
 
                     // Update and save the import state (unless in dry-run mode or gap-filling mode)
-                    if !dry_run && gap_fill_heart_rate.is_none() {
+                    if !dry_run && gap_fill_heart_rate.is_none() && gap_fill_nutrition.is_none() {
                         if let Some(ts) = latest_timestamp {
                             import_state.last_imported_timestamp = Some(ts);
                             import_state.records_imported += total_records;
@@ -518,6 +574,12 @@ async fn main() {
                         println!("💡 Gap-filling is a maintenance operation - run normal sync first to update state");
                         if let Some(ts) = latest_timestamp {
                             println!("Latest gap-filled timestamp: {}", ts);
+                        }
+                    } else if gap_fill_nutrition.is_some() {
+                        println!("Nutrition gap-filling mode: State file not updated");
+                        println!("💡 Gap-filling is a maintenance operation - run normal sync first to update state");
+                        if let Some(ts) = latest_timestamp {
+                            println!("Latest gap-filled nutrition timestamp: {}", ts);
                         }
                     }
                 }
