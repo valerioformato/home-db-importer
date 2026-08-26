@@ -1392,13 +1392,15 @@ impl HealthDataReader {
         // populated in exports, so the delta from baseline (in the child table)
         // is used as the meaningful value.
         let query = match since {
-            Some(_timestamp) => "SELECT st.start_time, st.end_time, st.baseline, d.delta, ai.app_name
+            Some(_timestamp) => {
+                "SELECT st.start_time, st.end_time, st.baseline, d.delta, ai.app_name
                   FROM skin_temperature_record_table st
                   LEFT JOIN skin_temperature_delta_table d ON st.row_id = d.parent_key
                   LEFT JOIN application_info_table ai ON st.app_info_id = ai.row_id
                   WHERE st.start_time > ?
                   ORDER BY st.start_time ASC"
-                .to_string(),
+                    .to_string()
+            }
             None => "SELECT st.start_time, st.end_time, st.baseline, d.delta, ai.app_name
                   FROM skin_temperature_record_table st
                   LEFT JOIN skin_temperature_delta_table d ON st.row_id = d.parent_key
