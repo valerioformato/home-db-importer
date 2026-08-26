@@ -58,7 +58,12 @@ impl HealthDataReader {
         // Check for specific tables and their record counts
         let tables_to_check = [
             "heart_rate_record_table",
+            "resting_heart_rate_record_table",
+            "heart_rate_variability_rmssd_record_table",
             "steps_record_table",
+            "distance_record_table",
+            "speed_record_table",
+            "activity_intensity_record_table",
             "sleep_session_record_table",
             "weight_record_table",
             "active_calories_burned_record_table",
@@ -66,6 +71,7 @@ impl HealthDataReader {
             "basal_metabolic_rate_record_table",
             "body_fat_record_table",
             "exercise_session_record_table",
+            "skin_temperature_record_table",
             "nutrition_record_table",
             "hydration_record_table",
         ];
@@ -953,6 +959,512 @@ impl HealthDataReader {
         })
     }
 
+    /// Retrieves resting heart rate data after a specific timestamp
+    pub fn get_resting_heart_rate_since(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<HealthRecord>, Box<dyn Error>> {
+        if !self.db_exists() {
+            return Err(format!("Database file does not exist: {}", self.db_path).into());
+        }
+
+        let conn = self.open_connection()?;
+        let mut records = Vec::new();
+
+        // Query for resting heart rate records
+        let query = match since {
+            Some(_timestamp) => "SELECT rhr.time, rhr.beats_per_minute, ai.app_name
+                  FROM resting_heart_rate_record_table rhr
+                  LEFT JOIN application_info_table ai ON rhr.app_info_id = ai.row_id
+                  WHERE rhr.time > ?
+                  ORDER BY rhr.time ASC"
+                .to_string(),
+            None => "SELECT rhr.time, rhr.beats_per_minute, ai.app_name
+                  FROM resting_heart_rate_record_table rhr
+                  LEFT JOIN application_info_table ai ON rhr.app_info_id = ai.row_id
+                  ORDER BY rhr.time ASC"
+                .to_string(),
+        };
+
+        let mut stmt = match conn.prepare(&query) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                // If the table doesn't exist yet, return empty results
+                if e.to_string().contains("no such table") {
+                    return Ok(Vec::new());
+                }
+                return Err(Box::new(e));
+            }
+        };
+
+        let mut rows = match since {
+            Some(timestamp) => {
+                let unix_timestamp = timestamp.timestamp_millis();
+                stmt.query([unix_timestamp])?
+            }
+            None => stmt.query([])?,
+        };
+
+        while let Some(row_result) = rows.next()? {
+            match self.map_resting_heart_rate_row(row_result) {
+                Ok(record) => records.push(record),
+                Err(e) => eprintln!("Error reading resting heart rate record: {}", e),
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Maps a database row to a RestingHeartRate HealthRecord
+    fn map_resting_heart_rate_row(&self, row: &Row) -> SqliteResult<HealthRecord> {
+        let time_millis: i64 = row.get(0)?;
+        let value: i64 = row.get(1)?; // beats_per_minute is an INTEGER in the schema
+        let app_name: String = row.get(2).unwrap_or_else(|_| "unknown".to_string());
+
+        let timestamp = Utc
+            .timestamp_millis_opt(time_millis)
+            .single()
+            .unwrap_or_else(Utc::now);
+
+        let mut metadata = HashMap::new();
+        metadata.insert("app_name".to_string(), app_name);
+        metadata.insert("unit".to_string(), "bpm".to_string());
+
+        Ok(HealthRecord {
+            record_type: "RestingHeartRate".to_string(),
+            timestamp,
+            value: value as f64, // Convert INTEGER to f64
+            metadata,
+        })
+    }
+
+    /// Retrieves heart rate variability (RMSSD) data after a specific timestamp
+    pub fn get_heart_rate_variability_since(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<HealthRecord>, Box<dyn Error>> {
+        if !self.db_exists() {
+            return Err(format!("Database file does not exist: {}", self.db_path).into());
+        }
+
+        let conn = self.open_connection()?;
+        let mut records = Vec::new();
+
+        // Query for heart rate variability (RMSSD) records
+        let query = match since {
+            Some(_timestamp) => "SELECT hrv.time, hrv.heart_rate_variability_millis, ai.app_name
+                  FROM heart_rate_variability_rmssd_record_table hrv
+                  LEFT JOIN application_info_table ai ON hrv.app_info_id = ai.row_id
+                  WHERE hrv.time > ?
+                  ORDER BY hrv.time ASC"
+                .to_string(),
+            None => "SELECT hrv.time, hrv.heart_rate_variability_millis, ai.app_name
+                  FROM heart_rate_variability_rmssd_record_table hrv
+                  LEFT JOIN application_info_table ai ON hrv.app_info_id = ai.row_id
+                  ORDER BY hrv.time ASC"
+                .to_string(),
+        };
+
+        let mut stmt = match conn.prepare(&query) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                // If the table doesn't exist yet, return empty results
+                if e.to_string().contains("no such table") {
+                    return Ok(Vec::new());
+                }
+                return Err(Box::new(e));
+            }
+        };
+
+        let mut rows = match since {
+            Some(timestamp) => {
+                let unix_timestamp = timestamp.timestamp_millis();
+                stmt.query([unix_timestamp])?
+            }
+            None => stmt.query([])?,
+        };
+
+        while let Some(row_result) = rows.next()? {
+            match self.map_heart_rate_variability_row(row_result) {
+                Ok(record) => records.push(record),
+                Err(e) => eprintln!("Error reading heart rate variability record: {}", e),
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Maps a database row to a HeartRateVariability HealthRecord
+    fn map_heart_rate_variability_row(&self, row: &Row) -> SqliteResult<HealthRecord> {
+        let time_millis: i64 = row.get(0)?;
+        let rmssd: Option<f64> = row.get(1).ok();
+        let app_name: String = row.get(2).unwrap_or_else(|_| "unknown".to_string());
+
+        let timestamp = Utc
+            .timestamp_millis_opt(time_millis)
+            .single()
+            .unwrap_or_else(Utc::now);
+
+        let mut metadata = HashMap::new();
+        metadata.insert("app_name".to_string(), app_name);
+        metadata.insert("unit".to_string(), "ms".to_string());
+        metadata.insert("measure".to_string(), "rmssd".to_string());
+
+        Ok(HealthRecord {
+            record_type: "HeartRateVariability".to_string(),
+            timestamp,
+            value: rmssd.unwrap_or(0.0),
+            metadata,
+        })
+    }
+
+    /// Retrieves distance data after a specific timestamp
+    pub fn get_distance_since(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<HealthRecord>, Box<dyn Error>> {
+        if !self.db_exists() {
+            return Err(format!("Database file does not exist: {}", self.db_path).into());
+        }
+
+        let conn = self.open_connection()?;
+        let mut records = Vec::new();
+
+        // Query for distance records
+        let query = match since {
+            Some(_timestamp) => "SELECT d.start_time, d.end_time, d.distance, ai.app_name
+                  FROM distance_record_table d
+                  LEFT JOIN application_info_table ai ON d.app_info_id = ai.row_id
+                  WHERE d.start_time > ?
+                  ORDER BY d.start_time ASC"
+                .to_string(),
+            None => "SELECT d.start_time, d.end_time, d.distance, ai.app_name
+                  FROM distance_record_table d
+                  LEFT JOIN application_info_table ai ON d.app_info_id = ai.row_id
+                  ORDER BY d.start_time ASC"
+                .to_string(),
+        };
+
+        let mut stmt = match conn.prepare(&query) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                // If the table doesn't exist yet, return empty results
+                if e.to_string().contains("no such table") {
+                    return Ok(Vec::new());
+                }
+                return Err(Box::new(e));
+            }
+        };
+
+        let mut rows = match since {
+            Some(timestamp) => {
+                let unix_timestamp = timestamp.timestamp_millis();
+                stmt.query([unix_timestamp])?
+            }
+            None => stmt.query([])?,
+        };
+
+        while let Some(row_result) = rows.next()? {
+            match self.map_distance_row(row_result) {
+                Ok(record) => records.push(record),
+                Err(e) => eprintln!("Error reading distance record: {}", e),
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Maps a database row to a Distance HealthRecord
+    fn map_distance_row(&self, row: &Row) -> SqliteResult<HealthRecord> {
+        let start_time_millis: i64 = row.get(0)?;
+        let end_time_millis: i64 = row.get(1)?;
+        let distance: Option<f64> = row.get(2).ok();
+        let app_name: String = row.get(3).unwrap_or_else(|_| "unknown".to_string());
+
+        let timestamp = Utc
+            .timestamp_millis_opt(start_time_millis)
+            .single()
+            .unwrap_or_else(Utc::now);
+
+        let duration_millis = end_time_millis - start_time_millis;
+        let duration_minutes = duration_millis as f64 / (1000.0 * 60.0);
+
+        let mut metadata = HashMap::new();
+        metadata.insert("app_name".to_string(), app_name);
+        metadata.insert("unit".to_string(), "m".to_string());
+        metadata.insert("duration_minutes".to_string(), duration_minutes.to_string());
+        metadata.insert(
+            "end_time".to_string(),
+            Utc.timestamp_millis_opt(end_time_millis)
+                .single()
+                .unwrap_or_else(Utc::now)
+                .to_rfc3339(),
+        );
+
+        Ok(HealthRecord {
+            record_type: "Distance".to_string(),
+            timestamp,
+            value: distance.unwrap_or(0.0),
+            metadata,
+        })
+    }
+
+    /// Retrieves speed data after a specific timestamp
+    pub fn get_speed_since(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<HealthRecord>, Box<dyn Error>> {
+        if !self.db_exists() {
+            return Err(format!("Database file does not exist: {}", self.db_path).into());
+        }
+
+        let conn = self.open_connection()?;
+        let mut records = Vec::new();
+
+        // Query for speed records. The series table is lowercase while the
+        // top-level record table uses a capitalized name in the Health Connect
+        // export (speed_record_table -> SpeedRecordTable).
+        let query = match since {
+            Some(_timestamp) => "SELECT s.epoch_millis, s.speed, ai.app_name
+                  FROM speed_record_table s
+                  LEFT JOIN SpeedRecordTable srt ON s.parent_key = srt.row_id
+                  LEFT JOIN application_info_table ai ON srt.app_info_id = ai.row_id
+                  WHERE s.epoch_millis > ?
+                  ORDER BY s.epoch_millis ASC"
+                .to_string(),
+            None => "SELECT s.epoch_millis, s.speed, ai.app_name
+                  FROM speed_record_table s
+                  LEFT JOIN SpeedRecordTable srt ON s.parent_key = srt.row_id
+                  LEFT JOIN application_info_table ai ON srt.app_info_id = ai.row_id
+                  ORDER BY s.epoch_millis ASC"
+                .to_string(),
+        };
+
+        let mut stmt = match conn.prepare(&query) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                // If the table doesn't exist yet, return empty results
+                if e.to_string().contains("no such table") {
+                    return Ok(Vec::new());
+                }
+                return Err(Box::new(e));
+            }
+        };
+
+        let mut rows = match since {
+            Some(timestamp) => {
+                let unix_timestamp = timestamp.timestamp_millis();
+                stmt.query([unix_timestamp])?
+            }
+            None => stmt.query([])?,
+        };
+
+        while let Some(row_result) = rows.next()? {
+            match self.map_speed_row(row_result) {
+                Ok(record) => records.push(record),
+                Err(e) => eprintln!("Error reading speed record: {}", e),
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Maps a database row to a Speed HealthRecord
+    fn map_speed_row(&self, row: &Row) -> SqliteResult<HealthRecord> {
+        let time_millis: i64 = row.get(0)?;
+        let speed: Option<f64> = row.get(1).ok();
+        let app_name: String = row.get(2).unwrap_or_else(|_| "unknown".to_string());
+
+        let timestamp = Utc
+            .timestamp_millis_opt(time_millis)
+            .single()
+            .unwrap_or_else(Utc::now);
+
+        let mut metadata = HashMap::new();
+        metadata.insert("app_name".to_string(), app_name);
+        metadata.insert("unit".to_string(), "m/s".to_string());
+
+        Ok(HealthRecord {
+            record_type: "Speed".to_string(),
+            timestamp,
+            value: speed.unwrap_or(0.0),
+            metadata,
+        })
+    }
+
+    /// Retrieves activity intensity data after a specific timestamp
+    pub fn get_activity_intensity_since(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<HealthRecord>, Box<dyn Error>> {
+        if !self.db_exists() {
+            return Err(format!("Database file does not exist: {}", self.db_path).into());
+        }
+
+        let conn = self.open_connection()?;
+        let mut records = Vec::new();
+
+        // Query for activity intensity records
+        let query = match since {
+            Some(_timestamp) => "SELECT aic.start_time, aic.end_time, aic.type, ai.app_name
+                  FROM activity_intensity_record_table aic
+                  LEFT JOIN application_info_table ai ON aic.app_info_id = ai.row_id
+                  WHERE aic.start_time > ?
+                  ORDER BY aic.start_time ASC"
+                .to_string(),
+            None => "SELECT aic.start_time, aic.end_time, aic.type, ai.app_name
+                  FROM activity_intensity_record_table aic
+                  LEFT JOIN application_info_table ai ON aic.app_info_id = ai.row_id
+                  ORDER BY aic.start_time ASC"
+                .to_string(),
+        };
+
+        let mut stmt = match conn.prepare(&query) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                // If the table doesn't exist yet, return empty results
+                if e.to_string().contains("no such table") {
+                    return Ok(Vec::new());
+                }
+                return Err(Box::new(e));
+            }
+        };
+
+        let mut rows = match since {
+            Some(timestamp) => {
+                let unix_timestamp = timestamp.timestamp_millis();
+                stmt.query([unix_timestamp])?
+            }
+            None => stmt.query([])?,
+        };
+
+        while let Some(row_result) = rows.next()? {
+            match self.map_activity_intensity_row(row_result) {
+                Ok(record) => records.push(record),
+                Err(e) => eprintln!("Error reading activity intensity record: {}", e),
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Maps a database row to an ActivityIntensity HealthRecord
+    fn map_activity_intensity_row(&self, row: &Row) -> SqliteResult<HealthRecord> {
+        let start_time_millis: i64 = row.get(0)?;
+        let end_time_millis: i64 = row.get(1)?;
+        let intensity_type: i64 = row.get(2)?;
+        let app_name: String = row.get(3).unwrap_or_else(|_| "unknown".to_string());
+
+        let timestamp = Utc
+            .timestamp_millis_opt(start_time_millis)
+            .single()
+            .unwrap_or_else(Utc::now);
+
+        let duration_millis = end_time_millis - start_time_millis;
+        let duration_minutes = duration_millis as f64 / (1000.0 * 60.0);
+
+        let mut metadata = HashMap::new();
+        metadata.insert("app_name".to_string(), app_name);
+        metadata.insert("intensity_type".to_string(), intensity_type.to_string());
+        metadata.insert("duration_minutes".to_string(), duration_minutes.to_string());
+
+        Ok(HealthRecord {
+            record_type: "ActivityIntensity".to_string(),
+            timestamp,
+            value: intensity_type as f64,
+            metadata,
+        })
+    }
+
+    /// Retrieves skin temperature data after a specific timestamp
+    pub fn get_skin_temperature_since(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<HealthRecord>, Box<dyn Error>> {
+        if !self.db_exists() {
+            return Err(format!("Database file does not exist: {}", self.db_path).into());
+        }
+
+        let conn = self.open_connection()?;
+        let mut records = Vec::new();
+
+        // Query for skin temperature records. The baseline value is often not
+        // populated in exports, so the delta from baseline (in the child table)
+        // is used as the meaningful value.
+        let query = match since {
+            Some(_timestamp) => "SELECT st.start_time, st.end_time, st.baseline, d.delta, ai.app_name
+                  FROM skin_temperature_record_table st
+                  LEFT JOIN skin_temperature_delta_table d ON st.row_id = d.parent_key
+                  LEFT JOIN application_info_table ai ON st.app_info_id = ai.row_id
+                  WHERE st.start_time > ?
+                  ORDER BY st.start_time ASC"
+                .to_string(),
+            None => "SELECT st.start_time, st.end_time, st.baseline, d.delta, ai.app_name
+                  FROM skin_temperature_record_table st
+                  LEFT JOIN skin_temperature_delta_table d ON st.row_id = d.parent_key
+                  LEFT JOIN application_info_table ai ON st.app_info_id = ai.row_id
+                  ORDER BY st.start_time ASC"
+                .to_string(),
+        };
+
+        let mut stmt = match conn.prepare(&query) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                // If the table doesn't exist yet, return empty results
+                if e.to_string().contains("no such table") {
+                    return Ok(Vec::new());
+                }
+                return Err(Box::new(e));
+            }
+        };
+
+        let mut rows = match since {
+            Some(timestamp) => {
+                let unix_timestamp = timestamp.timestamp_millis();
+                stmt.query([unix_timestamp])?
+            }
+            None => stmt.query([])?,
+        };
+
+        while let Some(row_result) = rows.next()? {
+            match self.map_skin_temperature_row(row_result) {
+                Ok(record) => records.push(record),
+                Err(e) => eprintln!("Error reading skin temperature record: {}", e),
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Maps a database row to a SkinTemperature HealthRecord
+    fn map_skin_temperature_row(&self, row: &Row) -> SqliteResult<HealthRecord> {
+        let start_time_millis: i64 = row.get(0)?;
+        let end_time_millis: i64 = row.get(1)?;
+        let _baseline: Option<f64> = row.get(2).ok();
+        let delta: Option<f64> = row.get(3).ok();
+        let app_name: String = row.get(4).unwrap_or_else(|_| "unknown".to_string());
+
+        let timestamp = Utc
+            .timestamp_millis_opt(start_time_millis)
+            .single()
+            .unwrap_or_else(Utc::now);
+
+        let duration_millis = end_time_millis - start_time_millis;
+        let duration_minutes = duration_millis as f64 / (1000.0 * 60.0);
+
+        let mut metadata = HashMap::new();
+        metadata.insert("app_name".to_string(), app_name);
+        metadata.insert("unit".to_string(), "delta_celsius".to_string());
+        metadata.insert("duration_minutes".to_string(), duration_minutes.to_string());
+
+        Ok(HealthRecord {
+            record_type: "SkinTemperature".to_string(),
+            timestamp,
+            value: delta.unwrap_or(0.0),
+            metadata,
+        })
+    }
+
     /// Retrieves nutrition data after a specific timestamp
     pub fn get_nutrition_since(
         &self,
@@ -1405,6 +1917,66 @@ impl HealthDataReader {
             Err(e) => eprintln!("Error fetching exercise session data: {}", e),
         }
 
+        // Get resting heart rate data
+        match self.get_resting_heart_rate_since(since) {
+            Ok(records) => {
+                if !records.is_empty() {
+                    all_data.insert("RestingHeartRate".to_string(), records);
+                }
+            }
+            Err(e) => eprintln!("Error fetching resting heart rate data: {}", e),
+        }
+
+        // Get heart rate variability data
+        match self.get_heart_rate_variability_since(since) {
+            Ok(records) => {
+                if !records.is_empty() {
+                    all_data.insert("HeartRateVariability".to_string(), records);
+                }
+            }
+            Err(e) => eprintln!("Error fetching heart rate variability data: {}", e),
+        }
+
+        // Get distance data
+        match self.get_distance_since(since) {
+            Ok(records) => {
+                if !records.is_empty() {
+                    all_data.insert("Distance".to_string(), records);
+                }
+            }
+            Err(e) => eprintln!("Error fetching distance data: {}", e),
+        }
+
+        // Get speed data
+        match self.get_speed_since(since) {
+            Ok(records) => {
+                if !records.is_empty() {
+                    all_data.insert("Speed".to_string(), records);
+                }
+            }
+            Err(e) => eprintln!("Error fetching speed data: {}", e),
+        }
+
+        // Get activity intensity data
+        match self.get_activity_intensity_since(since) {
+            Ok(records) => {
+                if !records.is_empty() {
+                    all_data.insert("ActivityIntensity".to_string(), records);
+                }
+            }
+            Err(e) => eprintln!("Error fetching activity intensity data: {}", e),
+        }
+
+        // Get skin temperature data
+        match self.get_skin_temperature_since(since) {
+            Ok(records) => {
+                if !records.is_empty() {
+                    all_data.insert("SkinTemperature".to_string(), records);
+                }
+            }
+            Err(e) => eprintln!("Error fetching skin temperature data: {}", e),
+        }
+
         // Get nutrition data
         match self.get_nutrition_since(since) {
             Ok(records) => {
@@ -1433,7 +2005,7 @@ impl HealthDataReader {
 
     /// Gets health data for specific data types since a specific timestamp
     /// data_types: List of data types to include (e.g., ["HeartRate", "Steps", "TotalCalories"])
-    /// Available types: HeartRate, Steps, Sleep, SleepDuration, SleepState, Weight, ActiveCalories, TotalCalories, BasalMetabolicRate, BodyFat, ExerciseSession, Nutrition
+    /// Available types: HeartRate, RestingHeartRate, HeartRateVariability, Steps, Distance, Speed, ActivityIntensity, Sleep, SleepDuration, SleepState, Weight, ActiveCalories, TotalCalories, BasalMetabolicRate, BodyFat, ExerciseSession, SkinTemperature, Nutrition
     pub fn get_filtered_health_data_since(
         &self,
         since: Option<DateTime<Utc>>,
@@ -1579,6 +2151,78 @@ impl HealthDataReader {
                     }
                 }
                 Err(e) => eprintln!("Error fetching exercise session data: {}", e),
+            }
+        }
+
+        // Get resting heart rate data
+        if should_include("RestingHeartRate") {
+            match self.get_resting_heart_rate_since(since) {
+                Ok(records) => {
+                    if !records.is_empty() {
+                        all_data.insert("RestingHeartRate".to_string(), records);
+                    }
+                }
+                Err(e) => eprintln!("Error fetching resting heart rate data: {}", e),
+            }
+        }
+
+        // Get heart rate variability data
+        if should_include("HeartRateVariability") {
+            match self.get_heart_rate_variability_since(since) {
+                Ok(records) => {
+                    if !records.is_empty() {
+                        all_data.insert("HeartRateVariability".to_string(), records);
+                    }
+                }
+                Err(e) => eprintln!("Error fetching heart rate variability data: {}", e),
+            }
+        }
+
+        // Get distance data
+        if should_include("Distance") {
+            match self.get_distance_since(since) {
+                Ok(records) => {
+                    if !records.is_empty() {
+                        all_data.insert("Distance".to_string(), records);
+                    }
+                }
+                Err(e) => eprintln!("Error fetching distance data: {}", e),
+            }
+        }
+
+        // Get speed data
+        if should_include("Speed") {
+            match self.get_speed_since(since) {
+                Ok(records) => {
+                    if !records.is_empty() {
+                        all_data.insert("Speed".to_string(), records);
+                    }
+                }
+                Err(e) => eprintln!("Error fetching speed data: {}", e),
+            }
+        }
+
+        // Get activity intensity data
+        if should_include("ActivityIntensity") {
+            match self.get_activity_intensity_since(since) {
+                Ok(records) => {
+                    if !records.is_empty() {
+                        all_data.insert("ActivityIntensity".to_string(), records);
+                    }
+                }
+                Err(e) => eprintln!("Error fetching activity intensity data: {}", e),
+            }
+        }
+
+        // Get skin temperature data
+        if should_include("SkinTemperature") {
+            match self.get_skin_temperature_since(since) {
+                Ok(records) => {
+                    if !records.is_empty() {
+                        all_data.insert("SkinTemperature".to_string(), records);
+                    }
+                }
+                Err(e) => eprintln!("Error fetching skin temperature data: {}", e),
             }
         }
 

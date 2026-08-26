@@ -113,7 +113,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// Only import specific data types (comma-separated). Available: HeartRate,Steps,Sleep,Weight,TotalCalories,BasalMetabolicRate,BodyFat,ExerciseSession
+        /// Only import specific data types (comma-separated). Available: HeartRate,RestingHeartRate,HeartRateVariability,Steps,Distance,Speed,ActivityIntensity,Sleep,Weight,ActiveCalories,TotalCalories,BasalMetabolicRate,BodyFat,ExerciseSession,SkinTemperature,Nutrition
         #[arg(long)]
         data_types: Option<String>,
 

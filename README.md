@@ -52,13 +52,21 @@ home-db-importer validate-csv --source data.csv --details
 The following Health Connect data types are supported:
 
 - Heart Rate
+- Resting Heart Rate
+- Heart Rate Variability (RMSSD)
 - Steps
+- Distance
+- Speed
+- Activity Intensity
 - Sleep (with stage detection: AWAKE, LIGHT, DEEP, REM)
 - Weight
+- Active Calories Burned
 - Total Calories Burned
 - Basal Metabolic Rate
 - Body Fat Percentage
 - Exercise Sessions
+- Skin Temperature (delta from baseline)
+- Nutrition (energy, macronutrients, micronutrients)
 
 ## License
 
