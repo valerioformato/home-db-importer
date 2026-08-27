@@ -64,7 +64,7 @@ The following Health Connect data types are supported:
 - Total Calories Burned
 - Basal Metabolic Rate
 - Body Fat Percentage
-- Exercise Sessions
+- Exercise Sessions (duration in minutes; `calories` field in kcal when a reliable source exists — Strava 1:1 record match or an exact start+end timestamp match)
 - Skin Temperature (delta from baseline)
 - Nutrition (energy, macronutrients, micronutrients)
 

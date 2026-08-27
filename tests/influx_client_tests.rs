@@ -17,6 +17,7 @@ fn create_sample_datapoint(measurement: &str, value: f64, timestamp: &str) -> Da
         time: dt,
         tags,
         field_value: value,
+        extra_fields: HashMap::new(),
     }
 }
 

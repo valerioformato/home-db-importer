@@ -16,6 +16,8 @@ pub struct HealthRecord {
     pub record_type: String, // Type of health record (e.g., "HeartRate", "Steps")
     pub timestamp: DateTime<Utc>, // When the measurement was taken
     pub value: f64,               // The measurement value
+    /// Additional numeric fields written alongside `value` (e.g. workout calories)
+    pub extra_fields: HashMap<String, f64>,
     pub metadata: HashMap<String, String>, // Additional data like device info, etc.
 }
 
@@ -171,6 +173,7 @@ impl HealthDataReader {
             record_type: "HeartRate".to_string(),
             timestamp,
             value: value as f64, // Convert INTEGER to f64
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -252,6 +255,7 @@ impl HealthDataReader {
             record_type: "Steps".to_string(),
             timestamp,
             value: value as f64, // Convert INTEGER to f64
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -378,6 +382,7 @@ impl HealthDataReader {
             record_type: "Sleep".to_string(),
             timestamp: start_timestamp,
             value: stage_value, // Use stage value for visualization
+            extra_fields: HashMap::new(),
             metadata: start_metadata,
         });
 
@@ -394,6 +399,7 @@ impl HealthDataReader {
             record_type: "Sleep".to_string(),
             timestamp: end_timestamp,
             value: 0.0, // End of this sleep stage
+            extra_fields: HashMap::new(),
             metadata: end_metadata,
         });
 
@@ -409,6 +415,7 @@ impl HealthDataReader {
             record_type: "SleepDuration".to_string(),
             timestamp: start_timestamp,
             value: duration_minutes, // Duration in minutes for bar charts
+            extra_fields: HashMap::new(),
             metadata: duration_metadata,
         });
 
@@ -423,6 +430,7 @@ impl HealthDataReader {
             record_type: "SleepState".to_string(),
             timestamp: start_timestamp,
             value: stage_value, // Numeric value representing the sleep stage
+            extra_fields: HashMap::new(),
             metadata: state_metadata,
         });
 
@@ -507,6 +515,7 @@ impl HealthDataReader {
             record_type: "Weight".to_string(),
             timestamp,
             value: weight_value,
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -602,6 +611,7 @@ impl HealthDataReader {
             record_type: "ActiveCalories".to_string(),
             timestamp,
             value: energy_value,
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -695,6 +705,7 @@ impl HealthDataReader {
             record_type: "TotalCalories".to_string(),
             timestamp: start_timestamp,
             value: energy_value,
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -777,6 +788,7 @@ impl HealthDataReader {
             record_type: "BasalMetabolicRate".to_string(),
             timestamp,
             value: bmr_value,
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -859,6 +871,7 @@ impl HealthDataReader {
             record_type: "BodyFat".to_string(),
             timestamp,
             value: percentage_value,
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -875,22 +888,49 @@ impl HealthDataReader {
         let conn = self.open_connection()?;
         let mut records = Vec::new();
 
-        // Query for exercise session records
+        // Query for exercise session records.
+        //
+        // The calorie subquery only returns a value when there is a *reliable*
+        // per-workout calorie figure:
+        //   * Strava rows, matched 1:1 by their client_record_id
+        //     ("strava-exercise-N" -> "strava-calories-N"), or
+        //   * any other app whose calorie row has the exact same start and end
+        //     timestamps as the session.
+        // Google Fit / Health write coarse overlapping streams (and 15-min BMR
+        // buckets) rather than per-workout values, so they deliberately do not
+        // produce a figure here. `energy` is stored in joules.
+        let calorie_subquery = "
+              (SELECT t.energy
+                 FROM total_calories_burned_record_table t
+                WHERE (
+                        (es.client_record_id LIKE 'strava-exercise-%'
+                         AND t.client_record_id = 'strava-calories-'
+                                || substr(es.client_record_id, length('strava-exercise-') + 1))
+                        OR
+                        ((es.client_record_id IS NULL
+                          OR es.client_record_id NOT LIKE 'strava-%')
+                         AND t.start_time = es.start_time
+                         AND t.end_time = es.end_time)
+                      )
+                LIMIT 1)";
+
         let query = match since {
             Some(timestamp) => {
                 let _unix_timestamp = timestamp.timestamp_millis();
-                "SELECT es.start_time, es.end_time, es.exercise_type, es.title, ai.app_name
-                 FROM exercise_session_record_table es
-                 LEFT JOIN application_info_table ai ON es.app_info_id = ai.row_id
-                 WHERE es.start_time > ? 
-                 ORDER BY es.start_time ASC"
-                    .to_string()
+                format!(
+                    "SELECT es.start_time, es.end_time, es.exercise_type, es.title, ai.app_name, {calorie_subquery}
+                     FROM exercise_session_record_table es
+                     LEFT JOIN application_info_table ai ON es.app_info_id = ai.row_id
+                     WHERE es.start_time > ?
+                     ORDER BY es.start_time ASC"
+                )
             }
-            None => "SELECT es.start_time, es.end_time, es.exercise_type, es.title, ai.app_name
+            None => format!(
+                "SELECT es.start_time, es.end_time, es.exercise_type, es.title, ai.app_name, {calorie_subquery}
                  FROM exercise_session_record_table es
                  LEFT JOIN application_info_table ai ON es.app_info_id = ai.row_id
                  ORDER BY es.start_time ASC"
-                .to_string(),
+            ),
         };
 
         let mut stmt = match conn.prepare(&query) {
@@ -929,6 +969,7 @@ impl HealthDataReader {
         let exercise_type: i64 = row.get(2)?;
         let title: String = row.get(3).unwrap_or_else(|_| "Unknown".to_string());
         let app_name: String = row.get(4).unwrap_or_else(|_| "unknown".to_string());
+        let calorie_energy: Option<f64> = row.get(5).ok();
 
         let start_timestamp = Utc
             .timestamp_millis_opt(start_time_millis)
@@ -938,6 +979,13 @@ impl HealthDataReader {
         // Calculate duration in minutes
         let duration_millis = end_time_millis - start_time_millis;
         let duration_minutes = duration_millis as f64 / (1000.0 * 60.0);
+
+        // Per-workout calories in kcal. Only present when a reliable source
+        // exists (see the calorie subquery in get_exercise_sessions_since).
+        let mut extra_fields = HashMap::new();
+        if let Some(energy_joules) = calorie_energy {
+            extra_fields.insert("calories".to_string(), energy_joules / 4184.0);
+        }
 
         let mut metadata = HashMap::new();
         metadata.insert("app_name".to_string(), app_name);
@@ -955,6 +1003,7 @@ impl HealthDataReader {
             record_type: "ExerciseSession".to_string(),
             timestamp: start_timestamp,
             value: duration_minutes, // Use duration as the value for visualization
+            extra_fields,
             metadata,
         })
     }
@@ -1034,6 +1083,7 @@ impl HealthDataReader {
             record_type: "RestingHeartRate".to_string(),
             timestamp,
             value: value as f64, // Convert INTEGER to f64
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -1114,6 +1164,7 @@ impl HealthDataReader {
             record_type: "HeartRateVariability".to_string(),
             timestamp,
             value: rmssd.unwrap_or(0.0),
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -1205,6 +1256,7 @@ impl HealthDataReader {
             record_type: "Distance".to_string(),
             timestamp,
             value: distance.unwrap_or(0.0),
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -1288,6 +1340,7 @@ impl HealthDataReader {
             record_type: "Speed".to_string(),
             timestamp,
             value: speed.unwrap_or(0.0),
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -1372,6 +1425,7 @@ impl HealthDataReader {
             record_type: "ActivityIntensity".to_string(),
             timestamp,
             value: intensity_type as f64,
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -1463,6 +1517,7 @@ impl HealthDataReader {
             record_type: "SkinTemperature".to_string(),
             timestamp,
             value: delta.unwrap_or(0.0),
+            extra_fields: HashMap::new(),
             metadata,
         })
     }
@@ -1605,6 +1660,7 @@ impl HealthDataReader {
                     record_type: format!("Nutrition_{}", nutrient_name),
                     timestamp,
                     value: converted_value,
+                    extra_fields: HashMap::new(),
                     metadata,
                 });
             }

@@ -25,6 +25,8 @@ pub struct DataPoint {
     pub tags: HashMap<String, String>,
     /// The field set for the data point
     pub field_value: f64,
+    /// Additional numeric fields written alongside `field_value`
+    pub extra_fields: HashMap<String, f64>,
 }
 
 impl InfluxClient {
@@ -153,6 +155,7 @@ impl InfluxClient {
                         time: timestamp,
                         tags,
                         field_value: float_value,
+                        extra_fields: HashMap::new(),
                     });
                 }
                 Err(_) => {
@@ -177,6 +180,9 @@ impl InfluxClient {
         let mut write_query = Timestamp::from(point.time)
             .into_query(point.measurement)
             .add_field("value", point.field_value);
+        for (field_name, field_value) in &point.extra_fields {
+            write_query = write_query.add_field(field_name, *field_value);
+        }
         for (tag_name, tag_value) in point.tags {
             write_query = write_query.add_tag(tag_name, tag_value);
         }
@@ -211,6 +217,9 @@ impl InfluxClient {
                 let mut write_query = Timestamp::from(point.time)
                     .into_query(&point.measurement)
                     .add_field("value", point.field_value);
+                for (field_name, field_value) in &point.extra_fields {
+                    write_query = write_query.add_field(field_name, *field_value);
+                }
                 for (tag_name, tag_value) in point.tags.clone() {
                     write_query = write_query.add_tag(tag_name, tag_value);
                 }
@@ -234,6 +243,9 @@ impl InfluxClient {
                 let mut write_query = Timestamp::from(point.time)
                     .into_query(&point.measurement)
                     .add_field("value", point.field_value);
+                for (field_name, field_value) in &point.extra_fields {
+                    write_query = write_query.add_field(field_name, *field_value);
+                }
 
                 // Add all tags to the query
                 for (tag_name, tag_value) in &point.tags {
@@ -327,6 +339,7 @@ impl InfluxClient {
                     time: record.timestamp,
                     tags,
                     field_value: record.value,
+                    extra_fields: record.extra_fields.clone(),
                 };
 
                 all_points.push(point);

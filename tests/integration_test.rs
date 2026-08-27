@@ -15,6 +15,7 @@ fn create_test_point(measurement: &str, value: f64, timestamp: &str) -> DataPoin
         time: dt,
         tags,
         field_value: value,
+        extra_fields: HashMap::new(),
     }
 }
 
