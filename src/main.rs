@@ -1,9 +1,13 @@
 use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::{Parser, Subcommand};
+mod car_trips;
 mod csv_parser;
 mod health_data;
 mod influx_client;
 mod state_management;
+use car_trips::{
+    dedupe_trips, parse_trips_from_snapshots, trips_from_state_object, trips_to_points, HaClient,
+};
 use csv_parser::CsvParser;
 use health_data::HealthDataReader;
 use influx_client::InfluxClient;
@@ -128,6 +132,60 @@ enum Commands {
         /// Run normal sync first to update state, then use gap-filling as a maintenance operation.
         #[arg(long)]
         gap_fill_nutrition: Option<i64>,
+    },
+
+    /// Import vehicle trip data (L/100km, EV share, eco scores) from a
+    /// Home Assistant trips sensor whose trip details live in attributes
+    ImportCarTrips {
+        /// Home Assistant base URL
+        #[arg(long, default_value = "http://homeassistant.local:8123")]
+        ha_url: String,
+
+        /// Home Assistant long-lived access token (can also be set via HA_TOKEN env var)
+        #[arg(long, env = "HA_TOKEN")]
+        ha_token: String,
+
+        /// Trips sensor entity id (attributes must contain a `trips` array)
+        #[arg(long, default_value = "sensor.garage_berta_jr_recent_trips")]
+        entity_id: String,
+
+        /// InfluxDB URL
+        #[arg(short, long, default_value = "http://localhost:8086")]
+        url: String,
+
+        /// InfluxDB organization
+        #[arg(short, long)]
+        org: String,
+
+        /// InfluxDB bucket/database
+        #[arg(short, long)]
+        bucket: String,
+
+        /// InfluxDB token for authentication
+        #[arg(short, long)]
+        token: String,
+
+        /// Measurement name in InfluxDB
+        #[arg(short, long, default_value = "car_trips")]
+        measurement: String,
+
+        /// State file to track last imported trip
+        #[arg(long, default_value = ".car_trips_import_state.json")]
+        state_file: String,
+
+        /// Force import all trips, ignoring state file
+        #[arg(long)]
+        force_all: bool,
+
+        /// Run in dry-run mode (don't write to InfluxDB, just show queries)
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Also mine Home Assistant recorder history for the last N days to
+        /// recover trips missed while the poller was not running. Bounded by
+        /// HA's recorder retention policy.
+        #[arg(long)]
+        backfill_days: Option<i64>,
     },
 
     /// Validate a CSV file format without importing
@@ -585,6 +643,190 @@ async fn main() {
                 }
                 Err(e) => {
                     eprintln!("Error writing health data to InfluxDB: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+
+        Commands::ImportCarTrips {
+            ha_url,
+            ha_token,
+            entity_id,
+            url,
+            org,
+            bucket,
+            token,
+            measurement,
+            state_file,
+            force_all,
+            dry_run,
+            backfill_days,
+        } => {
+            println!(
+                "Importing car trips from Home Assistant entity '{}'",
+                entity_id
+            );
+            println!("  HA URL: {}", ha_url);
+            println!("  InfluxDB URL: {}", url);
+            println!("  Organization: {}", org);
+            println!("  Bucket: {}", bucket);
+            println!("  Measurement: {}", measurement);
+            println!("  Dry-run mode: {}", if dry_run { "ON" } else { "OFF" });
+            println!("  State file: {}", state_file);
+
+            // Load the import state
+            let mut import_state = load_import_state(&state_file, &entity_id);
+
+            if force_all {
+                println!("Force import all trips (--force-all flag is set)");
+                import_state.last_imported_timestamp = None;
+            } else if let Some(timestamp) = import_state.last_imported_timestamp {
+                println!("Skipping trips that started before: {}", timestamp);
+                println!(
+                    "Previously imported: {} records",
+                    import_state.records_imported
+                );
+            } else {
+                println!("No previous import state found, importing all trips");
+            }
+
+            let ha = match HaClient::new(&ha_url, &ha_token) {
+                Ok(client) => client,
+                Err(e) => {
+                    eprintln!("Error creating Home Assistant client: {}", e);
+                    process::exit(1);
+                }
+            };
+
+            let mut trips = Vec::new();
+
+            // Optional backfill: mine recorded history snapshots for older trips
+            if let Some(days) = backfill_days {
+                let start = Utc::now() - chrono::Duration::days(days);
+                println!(
+                    "Mining Home Assistant history since {} ({} days back)",
+                    start.format("%Y-%m-%d %H:%M:%S"),
+                    days
+                );
+                match ha.get_history(&entity_id, start).await {
+                    Ok(snapshots) => {
+                        let found = parse_trips_from_snapshots(&snapshots);
+                        println!(
+                            "  Found {} trips in {} history snapshots",
+                            found.len(),
+                            snapshots.len()
+                        );
+                        trips.extend(found);
+                    }
+                    Err(e) => {
+                        eprintln!("Warning: history mining failed: {}", e);
+                        eprintln!("Continuing with the current sensor state only");
+                    }
+                }
+            }
+
+            // Current sensor state (always the freshest copy)
+            match ha.get_state(&entity_id).await {
+                Ok(state_obj) => trips.extend(trips_from_state_object(&state_obj)),
+                Err(e) => {
+                    eprintln!("Error reading HA entity state: {}", e);
+                    process::exit(1);
+                }
+            }
+
+            let mut trips = dedupe_trips(trips);
+            trips.sort_by_key(|t| t.start_ts);
+            println!("Found {} unique trips", trips.len());
+
+            // Filter trips based on the import state
+            let filtered_trips = if let Some(last_ts) = import_state.last_imported_timestamp {
+                let filtered: Vec<_> = trips
+                    .into_iter()
+                    .filter(|trip| trip.start_ts > last_ts)
+                    .collect();
+                println!(
+                    "Filtered to {} new trips (skipping previously imported)",
+                    filtered.len()
+                );
+                filtered
+            } else {
+                trips
+            };
+
+            if filtered_trips.is_empty() {
+                println!("No new trips to import");
+                return;
+            }
+
+            // Show a preview of what would be imported
+            println!("\nPreview of trips to be imported:");
+            for trip in filtered_trips.iter().take(5) {
+                match trip.l_per_100km() {
+                    Some(l) => println!(
+                        "  {} - {:.1} km - {:.2} L/100km",
+                        trip.start_ts.format("%Y-%m-%d %H:%M"),
+                        trip.distance_m.unwrap_or(0.0) / 1000.0,
+                        l
+                    ),
+                    None => println!(
+                        "  {} - (no distance data, will be skipped)",
+                        trip.start_ts.format("%Y-%m-%d %H:%M")
+                    ),
+                }
+            }
+            if filtered_trips.len() > 5 {
+                println!("  ... and {} more", filtered_trips.len() - 5);
+            }
+
+            let latest_timestamp = filtered_trips.iter().map(|t| t.start_ts).max();
+
+            let points = trips_to_points(&filtered_trips, &measurement);
+            if points.is_empty() {
+                println!("None of the new trips has usable distance data; nothing to import");
+                return;
+            }
+
+            let influx_client = if dry_run {
+                InfluxClient::new_dry_run(&url, &bucket, &token)
+            } else {
+                InfluxClient::new(&url, &bucket, &token)
+            };
+
+            match influx_client.write_points(&points).await {
+                Ok(_) => {
+                    let mode_prefix = if dry_run {
+                        "Would have"
+                    } else {
+                        "Successfully"
+                    };
+                    println!(
+                        "{} imported {} trip data points to InfluxDB",
+                        mode_prefix,
+                        points.len()
+                    );
+
+                    // Update and save the import state (unless in dry-run mode)
+                    if !dry_run {
+                        if let Some(ts) = latest_timestamp {
+                            import_state.last_imported_timestamp = Some(ts);
+                            import_state.records_imported += points.len();
+
+                            match save_import_state(&import_state, &state_file) {
+                                Ok(_) => {
+                                    println!("Updated import state saved to {}", state_file)
+                                }
+                                Err(e) => eprintln!("Failed to save import state: {}", e),
+                            }
+                        }
+                    } else {
+                        println!("Dry-run mode: State file not updated");
+                        if let Some(ts) = latest_timestamp {
+                            println!("Would update last imported timestamp to: {}", ts);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error writing trips to InfluxDB: {}", e);
                     process::exit(1);
                 }
             }
