@@ -1,4 +1,4 @@
-FROM rust:1.88-slim-bullseye as builder
+FROM rust:1.88-slim-bookworm as builder
 
 # Create a new empty shell project
 WORKDIR /usr/src/home-db-importer
@@ -8,7 +8,7 @@ COPY . .
 RUN cargo build --release
 
 # Create a new stage with a minimal image
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim
 
 # Install OpenSSL - required for HTTPS requests
 RUN apt-get update \
